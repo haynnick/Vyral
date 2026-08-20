@@ -1,0 +1,6 @@
+{
+  "name": "Vyral",
+  "description": "Performance-based short-form content distribution platform connecting brands with creators on TikTok and Instagram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
