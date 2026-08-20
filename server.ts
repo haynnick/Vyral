@@ -98,23 +98,24 @@ app.get('/api/waitlist', (req, res) => {
 
 // Helper to forward entry to Google Sheet webhook if configured
 async function forwardToGoogleSheet(entry: WaitlistEntry) {
-  const webhookUrl = process.env.GOOGLE_SHEETS_WEBHOOK_URL;
+  const webhookUrl = process.env.GOOGLE_SHEETS_WEBHOOK_URL || process.env.VITE_GOOGLE_SHEETS_WEBHOOK_URL;
   if (!webhookUrl) return;
 
   try {
-    await fetch(webhookUrl, {
+    const response = await fetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      redirect: 'follow',
       body: JSON.stringify({
         id: entry.id,
         name: entry.name,
         email: entry.email,
         role: entry.role,
         createdAt: entry.createdAt,
-        source: entry.source,
+        source: entry.source || 'Vyral Express Server',
       }),
     });
-    console.log('Successfully forwarded submission to Google Sheet webhook');
+    console.log('Google Sheets forward response status:', response.status);
   } catch (err) {
     console.error('Failed to forward submission to Google Sheet webhook:', err);
   }

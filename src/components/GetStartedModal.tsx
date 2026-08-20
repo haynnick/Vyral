@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { X, CheckCircle2, ArrowRight, Sparkles, Building2, Video, ShieldCheck } from 'lucide-react';
+import { X, CheckCircle2, ArrowRight, Building2, Video, ShieldCheck } from 'lucide-react';
 import { VyralLogo } from './VyralLogo';
+import { submitWaitlistEntry } from '../utils/sheetService';
 
 export type UserRoleType = 'brand' | 'creator' | 'general';
 
@@ -41,15 +42,11 @@ export const GetStartedModal: React.FC<GetStartedModalProps> = ({
     if (!email) return;
     setLoading(true);
     try {
-      await fetch('/api/waitlist', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: nameOrHandle || email.split('@')[0],
-          email: email.trim().toLowerCase(),
-          role: role === 'creator' ? 'creator' : 'brand',
-          source: 'Modal Early Access Form',
-        }),
+      await submitWaitlistEntry({
+        name: nameOrHandle || email.split('@')[0],
+        email: email.trim().toLowerCase(),
+        role: role === 'creator' ? 'creator' : 'brand',
+        source: 'Get Started Modal',
       });
       setSubmitted(true);
     } catch (err) {
