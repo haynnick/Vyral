@@ -15,10 +15,23 @@ import {
   AlertCircle,
   Edit3,
   Trash2,
+  Clock,
+  ThumbsDown,
+  RefreshCw,
+  Send,
+  User,
+  Film,
+  Zap,
 } from 'lucide-react';
-import { Campaign, UserProfile } from '../types';
+import { Campaign, UserProfile, SubmittedClip } from '../types';
 import { submitWaitlistEntry } from '../utils/sheetService';
-import { submitNewClip } from '../utils/clipStore';
+import {
+  submitNewClip,
+  getClipsByCampaign,
+  updateClipViews,
+  flagClip,
+} from '../utils/clipStore';
+import { fetchLiveVideoDetails } from '../utils/viewVerificationService';
 
 interface CampaignDetailsModalProps {
   campaign: Campaign | null;
@@ -42,15 +55,31 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
   const [clipperEmail, setClipperEmail] = useState('');
   const [clipUrl, setClipUrl] = useState('');
   const [platform, setPlatform] = useState('TikTok');
-  const [submittedClip, setSubmittedClip] = useState(false);
+  const [submittedClip, setSubmittedClip] = useState<SubmittedClip | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+
+  // Campaign owner management state
+  const [campaignClips, setCampaignClips] = useState<SubmittedClip[]>([]);
+  const [verifyingClipId, setVerifyingClipId] = useState<string | null>(null);
+  const [flaggingClipId, setFlaggingClipId] = useState<string | null>(null);
+  const [flagReason, setFlagReason] = useState('');
+  const [actionSuccessMsg, setActionSuccessMsg] = useState('');
+
+  const refreshCampaignClips = () => {
+    if (campaign?.id) {
+      setCampaignClips(getClipsByCampaign(campaign.id));
+    }
+  };
 
   useEffect(() => {
     if (currentUser?.email) {
       setClipperEmail(currentUser.email);
     }
-  }, [currentUser, isOpen]);
+    if (campaign?.id) {
+      refreshCampaignClips();
+    }
+  }, [currentUser, isOpen, campaign]);
 
   if (!isOpen || !campaign) return null;
 
@@ -79,32 +108,73 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
 
     setSubmitting(true);
     try {
-      // Save locally to user's clips store
-      submitNewClip({
+      // 1. Fetch real video metadata and live view count from the link
+      const verifiedDetails = await fetchLiveVideoDetails(clipUrl);
+
+      // 2. Submit new clip — platform automatically converts views into cash earnings!
+      const newClip = submitNewClip({
         clipperId: currentUser?.id || 'guest_clipper',
         clipperEmail: clipperEmail,
         clipperName: currentUser?.name || clipperEmail.split('@')[0],
         campaignId: campaign.id,
         campaignTitle: campaign.title,
-        platform,
+        platform: verifiedDetails.platform || platform,
         clipUrl,
+        videoTitle: verifiedDetails.title,
+        authorName: verifiedDetails.authorName,
+        thumbnailUrl: verifiedDetails.thumbnailUrl,
+        initialViews: verifiedDetails.views || 0,
         rateAmount: campaign.rateAmount,
         rateViews: campaign.rateViews,
       });
 
-      // Also sync to Google Sheets
+      // Also sync to Google Sheets waitlist/tracker
       await submitWaitlistEntry({
         name: currentUser?.name ? `${currentUser.name} (Clipper)` : `Clipper for ${campaign.title}`,
         email: clipperEmail,
         role: 'clipper',
-        source: `Submitted Clip: ${clipUrl} (${platform}) for Campaign ${campaign.title}`,
+        source: `Submitted Clip: ${clipUrl} (${platform}) - Auto-Converted: $${newClip.earnedAmount.toFixed(2)}`,
       });
-      setSubmittedClip(true);
+
+      refreshCampaignClips();
+      setSubmittedClip(newClip);
+      setClipUrl('');
     } catch (err) {
       console.warn('Clip submission error', err);
-      setSubmittedClip(true);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleFlag = (clipId: string) => {
+    flagClip(clipId, flagReason || 'Video flagged for terms violation or non-compliance.');
+    setFlaggingClipId(null);
+    setFlagReason('');
+    refreshCampaignClips();
+    setActionSuccessMsg('Clip flagged for review.');
+    setTimeout(() => setActionSuccessMsg(''), 4000);
+  };
+
+  const handleRefreshViews = async (clip: SubmittedClip) => {
+    setVerifyingClipId(clip.id);
+    try {
+      const details = await fetchLiveVideoDetails(clip.clipUrl);
+      const updated = updateClipViews(clip.id, details.views, campaign.rateAmount, campaign.rateViews, {
+        title: details.title,
+        authorName: details.authorName,
+        thumbnailUrl: details.thumbnailUrl,
+      });
+      refreshCampaignClips();
+      if (updated) {
+        setActionSuccessMsg(`Live views synced: ${details.views.toLocaleString()} views → $${updated.earnedAmount.toFixed(2)} automatically converted!`);
+      } else {
+        setActionSuccessMsg(`Live views synced: ${details.views.toLocaleString()} verified views.`);
+      }
+      setTimeout(() => setActionSuccessMsg(''), 4000);
+    } catch (err) {
+      console.error('Failed refreshing views', err);
+    } finally {
+      setVerifyingClipId(null);
     }
   };
 
@@ -136,68 +206,97 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
                 onClose();
                 onOpenEditCampaign(campaign);
               }}
-              className="px-2.5 py-1 rounded-lg bg-green-500/20 hover:bg-green-500/30 text-green-400 border border-green-500/40 text-xs font-bold flex items-center gap-1 transition-all cursor-pointer"
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+              title="Edit Campaign"
             >
-              <Edit3 className="w-3.5 h-3.5" />
-              <span>Edit Campaign</span>
+              <Edit3 className="w-4 h-4 text-green-400" />
+            </button>
+          )}
+
+          {isOwner && onDeleteCampaign && (
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm(`Are you sure you want to remove the campaign "${campaign.title}"?`)) {
+                  onDeleteCampaign(campaign.id);
+                  onClose();
+                }
+              }}
+              className="p-2 rounded-full bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer border border-red-500/20"
+              title="Delete Campaign"
+            >
+              <Trash2 className="w-4 h-4" />
             </button>
           )}
 
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-full text-gray-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            aria-label="Close Modal"
+            className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-gray-400 hover:text-white transition-colors cursor-pointer"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="p-6 sm:p-8 space-y-6 max-h-[85vh] overflow-y-auto">
-          {/* Header Info */}
-          <div className="space-y-2 pr-24">
+          {/* Header */}
+          <div className="space-y-2 pr-12">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-green-400 bg-green-950/60 px-2.5 py-1 rounded-full border border-green-500/20">
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-green-500/10 text-green-400 border border-green-500/20">
                 {campaign.category}
               </span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider ${
+                  isInactive
+                    ? 'bg-gray-800 text-gray-400 border border-gray-700'
+                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                }`}
+              >
+                {isInactive ? '🔒 Completed / Filled' : '🟢 Active Bounty'}
+              </span>
 
-              {isInactive ? (
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-400 bg-black/60 px-2.5 py-1 rounded-full border border-white/10">
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>100% Filled (Inactive)</span>
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-green-400 bg-green-950/80 px-2.5 py-1 rounded-full border border-green-500/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse" />
-                  <span>Active Campaign</span>
+              {/* Automated View-to-Cash badge */}
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 flex items-center gap-1">
+                <Zap className="w-3 h-3 text-cyan-400" />
+                <span>Automated View-to-Cash</span>
+              </span>
+
+              {isOwner && (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                  <User className="w-3 h-3 text-amber-400" />
+                  <span>Managed by You</span>
                 </span>
               )}
             </div>
 
-            <h2 className="text-2xl sm:text-3xl font-black text-white">{campaign.title}</h2>
-            <div className="text-sm text-gray-400 font-medium flex items-center gap-2">
-              <span>By {campaign.brandOrCreator}</span>
+            <h3 className="text-xl sm:text-2xl font-black text-white leading-tight">
+              {campaign.title}
+            </h3>
+
+            <div className="text-xs text-gray-400">
+              Sponsored by <span className="text-green-400 font-semibold">{campaign.brandOrCreator}</span>
             </div>
           </div>
 
-          {/* Rate & Budget Highlights */}
+          {/* Key Rates & Budget Progress */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="p-4 rounded-xl bg-[#121E17] border border-green-900/60 space-y-1">
-              <div className="text-xs text-gray-400 uppercase font-bold tracking-wider">Payout Rate</div>
-              <div className="text-2xl font-black text-green-400">
+              <div className="text-xs text-gray-400 uppercase font-bold tracking-wider">Automated Payout Rate</div>
+              <div className="text-2xl font-black text-green-400 flex items-baseline gap-1">
                 ${campaign.rateAmount}{' '}
                 <span className="text-sm font-normal text-gray-300">
                   / {campaign.rateViews.toLocaleString()} Views
                 </span>
               </div>
-              <div className="text-[11px] text-gray-400">
-                Verified CPM: ${((campaign.rateAmount / campaign.rateViews) * 1000).toFixed(2)} per 1,000 views
+              <div className="text-[11px] text-cyan-300 flex items-center gap-1">
+                <Zap className="w-3 h-3 text-cyan-400" />
+                <span>Auto-converts views into cash ($${((campaign.rateAmount / campaign.rateViews) * 1000).toFixed(2)} CPM)</span>
               </div>
             </div>
 
             <div className="p-4 rounded-xl bg-[#121E17] border border-green-900/60 space-y-2">
               <div className="flex justify-between text-xs font-bold">
-                <span className="text-gray-400 uppercase tracking-wider">Budget Allocation</span>
+                <span className="text-gray-400 uppercase tracking-wider">Campaign Escrow Budget</span>
                 <span className={isInactive ? 'text-gray-400' : 'text-green-400'}>
                   ${campaign.spent.toLocaleString()} / ${campaign.budget.toLocaleString()} ({fillPercent}%)
                 </span>
@@ -211,11 +310,19 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
                 />
               </div>
               <div className="text-[11px] text-gray-400 flex justify-between">
-                <span>{isInactive ? 'No budget remaining' : `$${remainingBudget.toLocaleString()} remaining`}</span>
+                <span>{isInactive ? 'No budget remaining' : `$${remainingBudget.toLocaleString()} escrow remaining`}</span>
                 <span>{campaign.totalViewsTarget.toLocaleString()} Views Target</span>
               </div>
             </div>
           </div>
+
+          {/* Action Success Banner */}
+          {actionSuccessMsg && (
+            <div className="p-3 bg-green-500/15 border border-green-500/30 rounded-xl text-xs text-green-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-green-400 shrink-0" />
+              <span>{actionSuccessMsg}</span>
+            </div>
+          )}
 
           {/* Description */}
           <div className="space-y-1.5">
@@ -292,6 +399,159 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
             </div>
           )}
 
+          {/* CAMPAIGN MANAGER AUTOMATED PERFORMANCE & TRACKING SECTION */}
+          {isOwner && (
+            <div className="p-5 rounded-2xl bg-black/60 border border-cyan-500/30 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Film className="w-4 h-4 text-cyan-400" />
+                  <h4 className="text-sm font-bold text-white">Automated Clip Performance & View-to-Cash Tracking</h4>
+                </div>
+                <span className="text-xs text-cyan-300 font-bold px-2.5 py-0.5 bg-cyan-950/80 rounded-full border border-cyan-500/40">
+                  {campaignClips.length} Clips Running
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-cyan-950/30 border border-cyan-500/20 text-xs text-cyan-200 flex items-start gap-2.5">
+                <Zap className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  <strong>100% Automated View Conversion:</strong> You don't need to manually release payouts. Vyral automatically verifies live views directly from TikTok, Shorts, and Reels URLs and converts them to money for creators in real time at <span className="font-mono text-cyan-300 font-bold">${campaign.rateAmount} per {campaign.rateViews.toLocaleString()} views</span>.
+                </p>
+              </div>
+
+              {campaignClips.length === 0 ? (
+                <div className="p-4 rounded-xl bg-white/5 border border-white/10 text-center text-xs text-gray-400">
+                  No video submissions received for this campaign yet.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {campaignClips.map((clip) => (
+                    <div
+                      key={clip.id}
+                      className="p-4 rounded-xl bg-[#101813] border border-white/15 space-y-3"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 rounded bg-white/10 text-[10px] font-bold text-gray-300">
+                              {clip.platform}
+                            </span>
+                            <span className="text-xs font-bold text-white">
+                              {clip.clipperName} ({clip.clipperEmail})
+                            </span>
+                          </div>
+                          {clip.videoTitle && (
+                            <p className="text-xs text-gray-300 font-medium mt-0.5">{clip.videoTitle}</p>
+                          )}
+                        </div>
+
+                        {/* Status Badge */}
+                        <div>
+                          {clip.status === 'flagged' ? (
+                            <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-red-500/20 text-red-300 border border-red-500/30 flex items-center gap-1">
+                              <AlertCircle className="w-3 h-3" />
+                              <span>Flagged</span>
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-green-500/20 text-green-300 border border-green-500/30 flex items-center gap-1">
+                              <Zap className="w-3 h-3 text-green-400" />
+                              <span>Auto-Converting to Cash</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Video Link & Metrics */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 text-xs bg-black/40 p-3 rounded-lg border border-white/10">
+                        <a
+                          href={clip.clipUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-green-400 hover:underline flex items-center gap-1 text-xs truncate max-w-xs sm:max-w-md"
+                        >
+                          <Video className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{clip.clipUrl}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+
+                        <div className="flex items-center gap-4">
+                          <div>
+                            <span className="text-[10px] text-gray-400 block">Verified Views</span>
+                            <span className="font-mono font-bold text-white">
+                              {clip.verifiedViews.toLocaleString()}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-gray-400 block">Auto-Paid to Creator</span>
+                            <span className="font-mono font-bold text-green-400">
+                              ${clip.earnedAmount.toFixed(2)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Controls for Manager (Sync & Quality Flag) */}
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleRefreshViews(clip)}
+                          disabled={verifyingClipId === clip.id}
+                          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-gray-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${verifyingClipId === clip.id ? 'animate-spin' : ''}`} />
+                          <span>{verifyingClipId === clip.id ? 'Checking...' : 'Sync Live Views'}</span>
+                        </button>
+
+                        {clip.status !== 'flagged' && (
+                          <button
+                            type="button"
+                            onClick={() => setFlaggingClipId(clip.id)}
+                            className="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/20 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <ThumbsDown className="w-3 h-3" />
+                            <span>Flag Video</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Flagging input */}
+                      {flaggingClipId === clip.id && (
+                        <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-lg space-y-2 mt-2">
+                          <label className="block text-xs font-semibold text-red-200">
+                            Reason for flagging clip:
+                          </label>
+                          <input
+                            type="text"
+                            value={flagReason}
+                            onChange={(e) => setFlagReason(e.target.value)}
+                            placeholder="e.g. Broken link / deleted video / incorrect hashtags"
+                            className="w-full px-3 py-2 bg-black/60 border border-red-500/40 rounded-lg text-xs text-white placeholder-gray-500 focus:outline-none"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setFlaggingClipId(null)}
+                              className="px-3 py-1 text-xs text-gray-400 hover:text-white"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleFlag(clip.id)}
+                              className="px-3 py-1 bg-red-500 text-white rounded text-xs font-bold"
+                            >
+                              Confirm Flag
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Submit Clip Form / Action Area */}
           {isInactive ? (
             <div className="p-4 rounded-xl bg-white/5 border border-white/10 text-center space-y-2">
@@ -306,20 +566,33 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
           ) : (
             <div className="pt-2 border-t border-white/5">
               {submittedClip ? (
-                <div className="p-4 rounded-xl bg-green-950/60 border border-green-500/30 text-center space-y-2">
-                  <CheckCircle2 className="w-8 h-8 text-green-400 mx-auto" />
-                  <div className="text-sm font-bold text-white">Clip Submitted for Tracking!</div>
-                  <p className="text-xs text-gray-300">
-                    We’ve logged your link. Once views are verified, payouts are distributed directly to your account.
+                <div className="p-5 rounded-xl bg-green-950/60 border border-green-500/30 text-center space-y-2.5">
+                  <div className="w-10 h-10 rounded-full bg-green-500/20 flex items-center justify-center mx-auto text-green-400">
+                    <Zap className="w-5 h-5 text-green-400" />
+                  </div>
+                  <div className="text-sm font-bold text-white">Clip Submitted & Automatically Converted!</div>
+                  <p className="text-xs text-gray-300 max-w-md mx-auto">
+                    Verified live views: <span className="text-white font-bold">{submittedClip.verifiedViews.toLocaleString()}</span>. The platform automatically converted this into <span className="text-green-400 font-bold font-mono">${submittedClip.earnedAmount.toFixed(2)}</span> in your earnings balance.
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => setSubmittedClip(null)}
+                    className="mt-2 text-xs text-green-400 hover:underline font-bold cursor-pointer"
+                  >
+                    + Submit Another Clip
+                  </button>
                 </div>
               ) : (
                 <form onSubmit={handleSubmitClip} className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-green-400">
-                      Submit Your Posted Clip
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-green-400 flex items-center gap-1.5">
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Submit Your Posted Clip</span>
                     </h4>
-                    <span className="text-[11px] text-gray-400">Earn ${campaign.rateAmount} per {campaign.rateViews.toLocaleString()} views</span>
+                    <span className="text-[11px] text-cyan-300 flex items-center gap-1">
+                      <Zap className="w-3 h-3" />
+                      <span>Auto-converts at ${campaign.rateAmount} / {campaign.rateViews.toLocaleString()} views</span>
+                    </span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -341,7 +614,7 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
                         required
                         value={clipUrl}
                         onChange={(e) => setClipUrl(e.target.value)}
-                        placeholder="https://tiktok.com/@you/video/..."
+                        placeholder="https://tiktok.com/@you/video/... or youtube.com/shorts/..."
                         className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs placeholder-gray-500 focus:border-green-400 focus:outline-hidden"
                       />
                     </div>
@@ -360,9 +633,16 @@ export const CampaignDetailsModal: React.FC<CampaignDetailsModalProps> = ({
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="px-5 py-2 rounded-lg bg-green-500 hover:bg-green-400 text-black text-xs font-bold shadow-md shadow-green-500/20 transition-all cursor-pointer disabled:opacity-50"
+                      className="px-5 py-2 rounded-lg bg-green-500 hover:bg-green-400 text-black text-xs font-bold shadow-md shadow-green-500/20 transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
                     >
-                      {submitting ? 'Submitting...' : 'Submit Clip for Payout'}
+                      {submitting ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          <span>Scanning Views & Auto-Converting...</span>
+                        </>
+                      ) : (
+                        <span>Submit & Auto-Convert Views</span>
+                      )}
                     </button>
                   </div>
                 </form>

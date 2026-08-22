@@ -23,10 +23,20 @@ import {
   Lock,
   AlertCircle,
   KeyRound,
+  RefreshCw,
+  ThumbsDown,
+  Check,
+  Zap,
 } from 'lucide-react';
 import { UserProfile, Campaign, SubmittedClip } from '../types';
-import { updateUserProfile, signOutUser, changePassword } from '../utils/authStore';
-import { getSubmittedClips, submitNewClip } from '../utils/clipStore';
+import { updateUserProfile, changePassword } from '../utils/authStore';
+import {
+  getSubmittedClips,
+  submitNewClip,
+  updateClipViews,
+  flagClip,
+} from '../utils/clipStore';
+import { fetchLiveVideoDetails } from '../utils/viewVerificationService';
 
 interface UserDashboardModalProps {
   isOpen: boolean;
@@ -53,8 +63,9 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
   onOpenLaunchModal,
   onSelectCampaignForClip,
 }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'campaigns' | 'clips' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'campaigns' | 'approvals' | 'clips' | 'settings'>('clips');
   const [clips, setClips] = useState<SubmittedClip[]>([]);
+  const [brandSubmissions, setBrandSubmissions] = useState<SubmittedClip[]>([]);
 
   // Profile Edit State
   const [name, setName] = useState('');
@@ -74,7 +85,41 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
   const [clipUrl, setClipUrl] = useState('');
   const [selectedCampId, setSelectedCampId] = useState('');
   const [clipPlatform, setClipPlatform] = useState('TikTok');
+  const [submittingClip, setSubmittingClip] = useState(false);
   const [clipSuccess, setClipSuccess] = useState('');
+
+  // Verification & Flagging State
+  const [verifyingClipId, setVerifyingClipId] = useState<string | null>(null);
+  const [flaggingClipId, setFlaggingClipId] = useState<string | null>(null);
+  const [flagReason, setFlagReason] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
+
+  const reloadData = () => {
+    if (!currentUser) return;
+    const allClips = getSubmittedClips();
+
+    // Clipper clips (authored by this user)
+    const myClips = allClips.filter(
+      (c) =>
+        c.clipperId === currentUser.id ||
+        (currentUser.email && c.clipperEmail.toLowerCase() === currentUser.email.toLowerCase())
+    );
+    setClips(myClips);
+
+    // Brand submissions (clips submitted to campaigns owned by this user)
+    const myCampIds = new Set(
+      campaigns
+        .filter(
+          (c) =>
+            (c.ownerId && c.ownerId === currentUser.id) ||
+            (c.ownerEmail && currentUser.email && c.ownerEmail.toLowerCase() === currentUser.email.toLowerCase())
+        )
+        .map((c) => c.id)
+    );
+
+    const submissionsForMyBrands = allClips.filter((c) => myCampIds.has(c.campaignId));
+    setBrandSubmissions(submissionsForMyBrands);
+  };
 
   useEffect(() => {
     if (currentUser) {
@@ -82,22 +127,16 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
       setHandle(currentUser.handle || '');
       setPayoutMethod(currentUser.payoutMethod || '');
       setBio(currentUser.bio || '');
-      // Load clips
-      const allClips = getSubmittedClips();
-      setClips(
-        allClips.filter(
-          (c) =>
-            c.clipperId === currentUser.id ||
-            (currentUser.email && c.clipperEmail.toLowerCase() === currentUser.email.toLowerCase())
-        )
-      );
+
+      reloadData();
+
       if (currentUser.role === 'clipper') {
         setActiveTab('clips');
       } else {
         setActiveTab('campaigns');
       }
     }
-  }, [currentUser, isOpen]);
+  }, [currentUser, isOpen, campaigns]);
 
   if (!isOpen || !currentUser) return null;
 
@@ -111,13 +150,15 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
       )
   );
 
-  // Calculate Clipper Stats
-  const totalViewsClipped = clips.reduce((acc, c) => acc + (c.verifiedViews || 0), 0);
-  const totalEarned = clips.reduce((acc, c) => acc + (c.earnedAmount || 0), 0);
+  // Clipper Stats (Auto-converted from live views)
+  const activeClips = clips.filter((c) => c.status !== 'flagged' && c.status !== 'rejected');
+  const totalVerifiedViews = activeClips.reduce((acc, c) => acc + (c.verifiedViews || 0), 0);
+  const totalAutoEarned = activeClips.reduce((acc, c) => acc + (c.earnedAmount || 0), 0);
 
-  // Calculate Brand Stats
+  // Brand Stats
   const totalBudgetCommitted = myCampaigns.reduce((acc, c) => acc + c.budget, 0);
   const totalViewsDelivered = myCampaigns.reduce((acc, c) => acc + (c.totalViewsDelivered || 0), 0);
+  const totalAutoDisbursed = brandSubmissions.reduce((acc, c) => acc + (c.earnedAmount || 0), 0);
 
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,29 +205,78 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
     }
   };
 
-  const handleQuickSubmitClip = (e: React.FormEvent) => {
+  const handleQuickSubmitClip = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clipUrl.trim() || !selectedCampId) return;
 
     const targetCamp = campaigns.find((c) => c.id === selectedCampId);
     if (!targetCamp) return;
 
-    const newClip = submitNewClip({
-      clipperId: currentUser.id,
-      clipperEmail: currentUser.email,
-      clipperName: currentUser.name,
-      campaignId: targetCamp.id,
-      campaignTitle: targetCamp.title,
-      platform: clipPlatform,
-      clipUrl,
-      rateAmount: targetCamp.rateAmount,
-      rateViews: targetCamp.rateViews,
-    });
+    setSubmittingClip(true);
+    try {
+      // 1. Fetch real video metadata and initial view count from the live video URL
+      const verifiedDetails = await fetchLiveVideoDetails(clipUrl);
 
-    setClips((prev) => [newClip, ...prev]);
-    setClipUrl('');
-    setClipSuccess('Clip submitted successfully for automated view verification!');
-    setTimeout(() => setClipSuccess(''), 3000);
+      // 2. Submit new clip — platform automatically calculates and converts views to cash!
+      const newClip = submitNewClip({
+        clipperId: currentUser.id,
+        clipperEmail: currentUser.email,
+        clipperName: currentUser.name,
+        campaignId: targetCamp.id,
+        campaignTitle: targetCamp.title,
+        platform: verifiedDetails.platform || clipPlatform,
+        clipUrl,
+        videoTitle: verifiedDetails.title,
+        authorName: verifiedDetails.authorName,
+        thumbnailUrl: verifiedDetails.thumbnailUrl,
+        initialViews: verifiedDetails.views || 0,
+        rateAmount: targetCamp.rateAmount,
+        rateViews: targetCamp.rateViews,
+      });
+
+      setClips((prev) => [newClip, ...prev]);
+      setClipUrl('');
+      setClipSuccess(`Clip verified! ${newClip.verifiedViews.toLocaleString()} views automatically converted into $${newClip.earnedAmount.toFixed(2)} cash balance.`);
+      setTimeout(() => setClipSuccess(''), 5000);
+    } catch (err) {
+      console.error('Quick submit clip error', err);
+    } finally {
+      setSubmittingClip(false);
+    }
+  };
+
+  const handleLiveSyncViews = async (clip: SubmittedClip) => {
+    setVerifyingClipId(clip.id);
+    const targetCamp = campaigns.find((c) => c.id === clip.campaignId);
+    const rateAmount = targetCamp?.rateAmount || 30;
+    const rateViews = targetCamp?.rateViews || 10000;
+
+    try {
+      const details = await fetchLiveVideoDetails(clip.clipUrl);
+      const updated = updateClipViews(clip.id, details.views, rateAmount, rateViews, {
+        title: details.title,
+        authorName: details.authorName,
+        thumbnailUrl: details.thumbnailUrl,
+      });
+      if (updated) {
+        reloadData();
+        setActionNotice(`Synced live views: ${details.views.toLocaleString()} views → $${updated.earnedAmount.toFixed(2)} automatically converted!`);
+        setTimeout(() => setActionNotice(''), 4000);
+      }
+    } catch (err) {
+      console.error('Failed to sync live views', err);
+    } finally {
+      setVerifyingClipId(null);
+    }
+  };
+
+  const handleFlagSubmission = (clipId: string) => {
+    flagClip(clipId, flagReason || 'Flagged for investigation.');
+    setFlaggingClipId(null);
+    setFlagReason('');
+    reloadData();
+    setActionNotice('Clip flagged for investigation.');
+    setTimeout(() => setActionNotice(''), 3500);
   };
 
   const getRoleIcon = () => {
@@ -268,6 +358,14 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
             </button>
           </div>
 
+          {/* Action Notification Banner */}
+          {actionNotice && (
+            <div className="mt-3 p-3 rounded-xl bg-green-500/15 border border-green-500/30 text-xs text-green-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-green-400 shrink-0" />
+              <span>{actionNotice}</span>
+            </div>
+          )}
+
           {/* Navigation Tabs */}
           <div className="flex items-center gap-2 py-3 border-b border-white/10 overflow-x-auto">
             {currentUser.role === 'clipper' ? (
@@ -282,7 +380,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                   }`}
                 >
                   <Film className="w-3.5 h-3.5" />
-                  <span>My Submitted Clips ({clips.length})</span>
+                  <span>My Auto-Earning Clips ({clips.length})</span>
                 </button>
                 <button
                   type="button"
@@ -294,7 +392,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                   }`}
                 >
                   <User className="w-3.5 h-3.5" />
-                  <span>Payout & Clipper Profile</span>
+                  <span>Payout & Profile Settings</span>
                 </button>
               </>
             ) : (
@@ -310,6 +408,18 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                 >
                   <Layers className="w-3.5 h-3.5" />
                   <span>My Campaigns ({myCampaigns.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('approvals')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    activeTab === 'approvals'
+                      ? 'bg-green-500 text-black shadow-md shadow-green-500/20'
+                      : 'text-gray-400 hover:text-white bg-white/5'
+                  }`}
+                >
+                  <Film className="w-3.5 h-3.5" />
+                  <span>Automated Clip Payouts ({brandSubmissions.length})</span>
                 </button>
                 <button
                   type="button"
@@ -333,28 +443,28 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
             {currentUser.role === 'clipper' && activeTab === 'clips' && (
               <div className="space-y-5">
                 {/* Clipper Top Stats Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="p-3.5 rounded-xl bg-black/40 border border-green-500/20">
-                    <span className="text-[11px] text-gray-400 block mb-1">Total Views Generated</span>
+                    <span className="text-[11px] text-gray-400 block mb-1">Total Verified Live Views</span>
                     <div className="text-xl font-bold text-white font-mono flex items-center gap-1.5">
                       <Eye className="w-4 h-4 text-green-400" />
-                      <span>{totalViewsClipped.toLocaleString()}</span>
+                      <span>{totalVerifiedViews.toLocaleString()}</span>
                     </div>
                   </div>
 
                   <div className="p-3.5 rounded-xl bg-black/40 border border-green-500/20">
-                    <span className="text-[11px] text-gray-400 block mb-1">Total Payout Earned</span>
+                    <span className="text-[11px] text-gray-400 block mb-1">Auto-Converted Earnings</span>
                     <div className="text-xl font-bold text-green-400 font-mono flex items-center gap-1.5">
                       <DollarSign className="w-4 h-4 text-green-400" />
-                      <span>${totalEarned.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                      <span>${totalAutoEarned.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
                     </div>
                   </div>
 
-                  <div className="p-3.5 rounded-xl bg-black/40 border border-green-500/20 col-span-2 sm:col-span-1">
-                    <span className="text-[11px] text-gray-400 block mb-1">Active Submissions</span>
-                    <div className="text-xl font-bold text-cyan-300 font-mono flex items-center gap-1.5">
-                      <Film className="w-4 h-4 text-cyan-400" />
-                      <span>{clips.length} Clips</span>
+                  <div className="p-3.5 rounded-xl bg-black/40 border border-cyan-500/20">
+                    <span className="text-[11px] text-gray-400 block mb-1">Automated Escrow Protocol</span>
+                    <div className="text-sm font-bold text-cyan-300 flex items-center gap-1.5 pt-1">
+                      <Zap className="w-4 h-4 text-cyan-400" />
+                      <span>Instant View-to-Cash</span>
                     </div>
                   </div>
                 </div>
@@ -363,7 +473,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                 <div className="p-4 rounded-xl bg-black/50 border border-white/15">
                   <h3 className="text-sm font-bold text-white mb-2 flex items-center gap-2">
                     <Send className="w-4 h-4 text-green-400" />
-                    <span>Submit a New Clip for Bounty Payout</span>
+                    <span>Submit a New Clip & Auto-Convert Views</span>
                   </h3>
                   <form onSubmit={handleQuickSubmitClip} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                     <div className="sm:col-span-4">
@@ -374,7 +484,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                         onChange={(e) => setSelectedCampId(e.target.value)}
                         className="w-full px-3 py-2 bg-black border border-white/15 rounded-lg text-xs text-white focus:outline-none focus:border-green-500"
                       >
-                        <option value="">-- Choose Bounty --</option>
+                        <option value="">-- Choose Campaign --</option>
                         {campaigns
                           .filter((c) => c.status === 'active')
                           .map((c) => (
@@ -403,20 +513,27 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                       <input
                         type="url"
                         required
-                        placeholder="https://tiktok.com/@clip/video/..."
+                        placeholder="https://tiktok.com/@you/video/... or shorts"
                         value={clipUrl}
                         onChange={(e) => setClipUrl(e.target.value)}
                         className="w-full px-3 py-2 bg-black border border-white/15 rounded-lg text-xs text-white focus:outline-none focus:border-green-500"
-                      >
-                      </input>
+                      />
                     </div>
 
                     <div className="sm:col-span-2 flex items-end">
                       <button
                         type="submit"
-                        className="w-full py-2 bg-green-500 hover:bg-green-400 text-black text-xs font-bold rounded-lg transition-all shadow-md shadow-green-500/20 cursor-pointer"
+                        disabled={submittingClip}
+                        className="w-full py-2 bg-green-500 hover:bg-green-400 text-black text-xs font-bold rounded-lg transition-all shadow-md shadow-green-500/20 cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
                       >
-                        Submit Clip
+                        {submittingClip ? (
+                          <>
+                            <RefreshCw className="w-3 h-3 animate-spin" />
+                            <span>Scanning...</span>
+                          </>
+                        ) : (
+                          <span>Submit & Convert</span>
+                        )}
                       </button>
                     </div>
                   </form>
@@ -432,8 +549,11 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                 {/* Clipper Submissions List */}
                 <div>
                   <h3 className="text-sm font-bold text-white mb-3 flex items-center justify-between">
-                    <span>Submitted Clips & Tracked Views</span>
-                    <span className="text-xs text-gray-400">Auto-synced every 60s</span>
+                    <span>My Tracked Clips & Real-time Auto-Payouts</span>
+                    <span className="text-xs text-cyan-300 flex items-center gap-1">
+                      <Zap className="w-3 h-3" />
+                      <span>100% Automated Conversion Active</span>
+                    </span>
                   </h3>
 
                   {clips.length === 0 ? (
@@ -441,60 +561,89 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                       <Film className="w-8 h-8 text-gray-500 mx-auto mb-2" />
                       <p className="text-sm text-gray-300 font-semibold">No clips submitted yet</p>
                       <p className="text-xs text-gray-500 mt-1">
-                        Browse active campaigns, grab raw footage, post to TikTok/Shorts, and submit links above.
+                        Browse active campaigns, grab raw footage, post to TikTok/Shorts, and submit links above. The system automatically converts views into cash!
                       </p>
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
+                    <div className="space-y-3">
                       {clips.map((clip) => (
                         <div
                           key={clip.id}
-                          className="p-3.5 rounded-xl bg-black/40 border border-white/10 hover:border-white/20 transition-all flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
+                          className="p-4 rounded-xl bg-black/40 border border-white/10 hover:border-white/20 transition-all space-y-2.5"
                         >
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-2">
-                              <span className="px-2 py-0.5 rounded bg-white/10 text-[10px] font-bold text-gray-300">
-                                {clip.platform}
-                              </span>
-                              <span className="text-xs font-bold text-white">{clip.campaignTitle}</span>
+                          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-2">
+                                <span className="px-2 py-0.5 rounded bg-white/10 text-[10px] font-bold text-gray-300">
+                                  {clip.platform}
+                                </span>
+                                <span className="text-xs font-bold text-white">{clip.campaignTitle}</span>
+                              </div>
+                              {clip.videoTitle && (
+                                <p className="text-xs text-gray-300 font-medium">{clip.videoTitle}</p>
+                              )}
+                              <a
+                                href={clip.clipUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-[11px] text-green-400 hover:underline flex items-center gap-1 truncate max-w-sm"
+                              >
+                                <span>{clip.clipUrl}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
                             </div>
-                            <a
-                              href={clip.clipUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-[11px] text-green-400 hover:underline flex items-center gap-1 truncate max-w-sm"
-                            >
-                              <span>{clip.clipUrl}</span>
-                              <ExternalLink className="w-3 h-3 shrink-0" />
-                            </a>
+
+                            {/* Status Badge */}
+                            <div>
+                              {clip.status === 'flagged' ? (
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-red-500/20 text-red-300 border border-red-500/30 flex items-center gap-1">
+                                  <AlertCircle className="w-3 h-3" />
+                                  <span>Flagged</span>
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-green-500/20 text-green-300 border border-green-500/30 flex items-center gap-1">
+                                  <Zap className="w-3 h-3 text-green-400" />
+                                  <span>Auto-Converting Views</span>
+                                </span>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-4 text-xs">
-                            <div>
-                              <span className="text-[10px] text-gray-400 block">Verified Views</span>
-                              <span className="font-mono font-bold text-white">
-                                {clip.verifiedViews.toLocaleString()}
-                              </span>
+                          {/* Rejection/Flag notice if any */}
+                          {clip.status === 'flagged' && clip.rejectionReason && (
+                            <div className="p-2.5 bg-red-950/40 border border-red-500/30 rounded-lg text-xs text-red-300">
+                              <span className="font-bold">Flagged Note: </span>
+                              <span>{clip.rejectionReason}</span>
+                            </div>
+                          )}
+
+                          {/* Metrics & Sync Views Button */}
+                          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/5 text-xs">
+                            <div className="flex items-center gap-4">
+                              <div>
+                                <span className="text-[10px] text-gray-400 block">Actual Live Views</span>
+                                <span className="font-mono font-bold text-white">
+                                  {clip.verifiedViews.toLocaleString()}
+                                </span>
+                              </div>
+
+                              <div>
+                                <span className="text-[10px] text-gray-400 block">Auto-Converted Money</span>
+                                <span className="font-mono font-bold text-green-400">
+                                  ${clip.earnedAmount.toFixed(2)}
+                                </span>
+                              </div>
                             </div>
 
-                            <div>
-                              <span className="text-[10px] text-gray-400 block">Earned</span>
-                              <span className="font-mono font-bold text-green-400">
-                                ${clip.earnedAmount.toFixed(2)}
-                              </span>
-                            </div>
-
-                            <div>
-                              <span
-                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                                  clip.status === 'paid'
-                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                    : 'bg-yellow-500/20 text-yellow-300 border border-yellow-500/30'
-                                }`}
-                              >
-                                {clip.status}
-                              </span>
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleLiveSyncViews(clip)}
+                              disabled={verifyingClipId === clip.id}
+                              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-gray-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${verifyingClipId === clip.id ? 'animate-spin' : ''}`} />
+                              <span>{verifyingClipId === clip.id ? 'Verifying...' : 'Sync Live Views & Recalculate'}</span>
+                            </button>
                           </div>
                         </div>
                       ))}
@@ -546,7 +695,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                   </div>
                 </div>
 
-                {/* My Campaigns List with Edit and Delete options */}
+                {/* My Campaigns List */}
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-bold text-white">Manage My Campaigns</h3>
@@ -587,6 +736,8 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                   ) : (
                     myCampaigns.map((camp) => {
                       const percentFilled = Math.min(100, Math.round((camp.spent / Math.max(1, camp.budget)) * 100));
+                      const campSubmissionCount = brandSubmissions.filter((c) => c.campaignId === camp.id).length;
+
                       return (
                         <div
                           key={camp.id}
@@ -599,7 +750,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                                   camp.status === 'active'
                                     ? 'bg-green-500/20 text-green-300 border border-green-500/30'
                                     : 'bg-red-500/20 text-red-300 border border-red-500/30'
-                                }`}
+                                  }`}
                               >
                                 {camp.status === 'active' ? '🟢 Active' : '🔒 Inactive'}
                               </span>
@@ -613,7 +764,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                             <div className="space-y-1 max-w-md pt-1">
                               <div className="flex justify-between text-[11px] text-gray-400">
                                 <span>Budget: ${camp.spent.toLocaleString()} / ${camp.budget.toLocaleString()}</span>
-                                <span className="font-mono text-green-400">${camp.rateAmount} per 10k views</span>
+                                <span className="font-mono text-green-400">${camp.rateAmount} per {camp.rateViews.toLocaleString()} views</span>
                               </div>
                               <div className="w-full bg-white/10 rounded-full h-1.5 overflow-hidden">
                                 <div
@@ -628,6 +779,17 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
 
                           {/* Action buttons */}
                           <div className="flex items-center gap-2 w-full sm:w-auto justify-end pt-2 sm:pt-0 border-t sm:border-t-0 border-white/5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveTab('approvals');
+                              }}
+                              className="px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border border-cyan-500/30"
+                            >
+                              <Film className="w-3.5 h-3.5" />
+                              <span>Clips & Payouts ({campSubmissionCount})</span>
+                            </button>
+
                             <button
                               type="button"
                               onClick={() => {
@@ -657,7 +819,164 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
               </div>
             )}
 
-            {/* TAB 3: SETTINGS & PAYOUT PROFILE */}
+            {/* TAB 3: BRAND AUTOMATED CLIP PAYOUTS & LIVE METRICS */}
+            {currentUser.role !== 'clipper' && activeTab === 'approvals' && (
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-white/10">
+                  <div>
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Film className="w-4 h-4 text-green-400" />
+                      <span>Automated Clip Performance & Payouts</span>
+                    </h3>
+                    <p className="text-xs text-gray-400 mt-0.5">
+                      Vyral automatically scans views and releases money directly to creators based on your agreed campaign rates.
+                    </p>
+                  </div>
+
+                  <div className="text-xs font-mono text-cyan-300 bg-cyan-950/40 border border-cyan-500/30 px-3 py-1.5 rounded-xl flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Auto-Disbursed: ${totalAutoDisbursed.toFixed(2)}</span>
+                  </div>
+                </div>
+
+                {brandSubmissions.length === 0 ? (
+                  <div className="p-8 text-center bg-black/30 border border-white/10 rounded-xl space-y-2">
+                    <Film className="w-8 h-8 text-gray-500 mx-auto mb-1" />
+                    <p className="text-sm text-gray-300 font-semibold">No submissions received yet</p>
+                    <p className="text-xs text-gray-500">
+                      When creators submit short-form clips to your campaigns, live views and converted payouts will be tracked automatically here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {brandSubmissions.map((clip) => (
+                      <div
+                        key={clip.id}
+                        className="p-4 rounded-xl bg-black/50 border border-white/15 space-y-3"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="px-2 py-0.5 rounded bg-white/10 text-[10px] font-bold text-gray-300">
+                                {clip.platform}
+                              </span>
+                              <span className="text-xs font-bold text-white">
+                                {clip.clipperName} ({clip.clipperEmail})
+                              </span>
+                              <span className="text-[11px] text-gray-400">→ {clip.campaignTitle}</span>
+                            </div>
+                            {clip.videoTitle && (
+                              <p className="text-xs text-gray-200 font-medium mt-1">{clip.videoTitle}</p>
+                            )}
+                          </div>
+
+                          <div>
+                            {clip.status === 'flagged' ? (
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-red-500/20 text-red-300 border border-red-500/30 flex items-center gap-1">
+                                <AlertCircle className="w-3 h-3" />
+                                <span>Flagged</span>
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-green-500/20 text-green-300 border border-green-500/30 flex items-center gap-1">
+                                <Zap className="w-3 h-3 text-green-400" />
+                                <span>Auto-Converted</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Video Link Preview and Actual Live Views */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 text-xs bg-black/60 p-3 rounded-lg border border-white/10">
+                          <a
+                            href={clip.clipUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-green-400 hover:underline flex items-center gap-1.5 truncate max-w-xs sm:max-w-md font-mono"
+                          >
+                            <Video className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{clip.clipUrl}</span>
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
+
+                          <div className="flex items-center gap-4">
+                            <div>
+                              <span className="text-[10px] text-gray-400 block">Verified Views</span>
+                              <span className="font-mono font-bold text-white">
+                                {clip.verifiedViews.toLocaleString()}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] text-gray-400 block">Auto-Paid Payout</span>
+                              <span className="font-mono font-bold text-green-400">
+                                ${clip.earnedAmount.toFixed(2)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Actions */}
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => handleLiveSyncViews(clip)}
+                            disabled={verifyingClipId === clip.id}
+                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-gray-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${verifyingClipId === clip.id ? 'animate-spin' : ''}`} />
+                            <span>{verifyingClipId === clip.id ? 'Scanning...' : 'Sync Live Views'}</span>
+                          </button>
+
+                          {clip.status !== 'flagged' && (
+                            <button
+                              type="button"
+                              onClick={() => setFlaggingClipId(clip.id)}
+                              className="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/20 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <ThumbsDown className="w-3 h-3" />
+                              <span>Flag Video</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Flagging input */}
+                        {flaggingClipId === clip.id && (
+                          <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-lg space-y-2 mt-2">
+                            <label className="block text-xs font-semibold text-red-200">
+                              Reason for flagging:
+                            </label>
+                            <input
+                              type="text"
+                              value={flagReason}
+                              onChange={(e) => setFlagReason(e.target.value)}
+                              placeholder="e.g. Missing product link / deleted video"
+                              className="w-full px-3 py-2 bg-black/60 border border-red-500/40 rounded-lg text-xs text-white placeholder-gray-500 focus:outline-none"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setFlaggingClipId(null)}
+                                className="px-3 py-1 text-xs text-gray-400 hover:text-white cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleFlagSubmission(clip.id)}
+                                className="px-3 py-1 bg-red-500 hover:bg-red-400 text-white rounded text-xs font-bold cursor-pointer"
+                              >
+                                Confirm Flag
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 4: SETTINGS & PAYOUT PROFILE */}
             {activeTab === 'settings' && (
               <div className="space-y-6 max-w-lg">
                 <form onSubmit={handleSaveProfile} className="space-y-4">
@@ -701,7 +1020,7 @@ export const UserDashboardModal: React.FC<UserDashboardModalProps> = ({
                         className="w-full px-3.5 py-2.5 bg-black/50 border border-white/15 rounded-xl text-sm text-white focus:outline-none focus:border-green-500"
                       />
                       <p className="text-[11px] text-gray-400 mt-1">
-                        Clippers are paid automatically per 10k verified views via instant transfer.
+                        Auto-disbursements are routed to this account as live views accumulate.
                       </p>
                     </div>
                   )}

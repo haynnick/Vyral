@@ -82,6 +82,222 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
+// GET /api/verify-video - Inspects video URL and fetches real metadata & view count
+app.get('/api/verify-video', async (req, res) => {
+  const urlParam = (req.query.url as string) || '';
+  if (!urlParam) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please provide a valid video URL in the "url" query parameter.',
+    });
+  }
+
+  const rawUrl = urlParam.trim();
+  const cleanUrl = rawUrl.split('?')[0].toLowerCase();
+
+  // 1. Detect platform
+  let platform: 'YouTube Shorts' | 'TikTok' | 'Instagram Reels' | 'Other' = 'Other';
+  if (cleanUrl.includes('youtube.com/shorts') || cleanUrl.includes('youtu.be') || cleanUrl.includes('youtube.com/watch')) {
+    platform = 'YouTube Shorts';
+  } else if (cleanUrl.includes('tiktok.com')) {
+    platform = 'TikTok';
+  } else if (cleanUrl.includes('instagram.com/reel') || cleanUrl.includes('instagram.com/p/')) {
+    platform = 'Instagram Reels';
+  }
+
+  try {
+    // --- YOUTUBE / SHORTS HANDLER ---
+    if (platform === 'YouTube Shorts') {
+      const ytMatch = rawUrl.match(/(?:youtube\.com\/(?:shorts\/|watch\?v=|v\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/i);
+      const videoId = ytMatch ? ytMatch[1] : null;
+
+      let title = 'YouTube Short Clip';
+      let author = 'Creator';
+      let thumbnail = videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '';
+      let views = 0;
+      let isLive = false;
+
+      if (videoId) {
+        // A. Try oEmbed
+        try {
+          const oembedRes = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+          });
+          if (oembedRes.ok) {
+            const oembedData = await oembedRes.json();
+            title = oembedData.title || title;
+            author = oembedData.author_name || author;
+            if (oembedData.thumbnail_url) thumbnail = oembedData.thumbnail_url;
+          }
+        } catch (e) {
+          console.warn('YouTube oEmbed lookup skipped', e);
+        }
+
+        // B. Fetch HTML to extract real view count
+        try {
+          const htmlRes = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+          });
+          if (htmlRes.ok) {
+            const html = await htmlRes.text();
+            // Match "viewCount":"12345"
+            const viewCountMatch = html.match(/"viewCount":"(\d+)"/);
+            if (viewCountMatch && viewCountMatch[1]) {
+              views = parseInt(viewCountMatch[1], 10);
+              isLive = true;
+            } else {
+              // Match "simpleText":"12,345 views"
+              const simpleMatch = html.match(/"views":\{"simpleText":"([\d,]+)\s+views"/i);
+              if (simpleMatch && simpleMatch[1]) {
+                views = parseInt(simpleMatch[1].replace(/,/g, ''), 10);
+                isLive = true;
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('YouTube HTML view count scrape error', e);
+        }
+      }
+
+      return res.json({
+        success: true,
+        url: rawUrl,
+        platform,
+        videoId: videoId || undefined,
+        title,
+        author,
+        thumbnail,
+        views,
+        isLiveFetched: isLive,
+        verifiedAt: new Date().toISOString(),
+      });
+    }
+
+    // --- TIKTOK HANDLER ---
+    if (platform === 'TikTok') {
+      let title = 'TikTok Video';
+      let author = 'TikTok Clipper';
+      let thumbnail = '';
+      let views = 0;
+      let isLive = false;
+
+      // Extract author if present in URL (@username)
+      const authorMatch = rawUrl.match(/@([a-zA-Z0-9_.-]+)/);
+      if (authorMatch) {
+        author = '@' + authorMatch[1];
+      }
+
+      // Try TikTok oEmbed API
+      try {
+        const ttRes = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(rawUrl)}`, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        if (ttRes.ok) {
+          const ttData = await ttRes.json();
+          title = ttData.title || title;
+          author = ttData.author_name ? `@${ttData.author_name}` : author;
+          thumbnail = ttData.thumbnail_url || thumbnail;
+          isLive = true;
+        }
+      } catch (e) {
+        console.warn('TikTok oEmbed lookup failed', e);
+      }
+
+      // Try fetching page HTML for stats
+      try {
+        const pageRes = await fetch(rawUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+          },
+        });
+        if (pageRes.ok) {
+          const html = await pageRes.text();
+          const playCountMatch = html.match(/"playCount":\s*(\d+)/) || html.match(/"viewsCount":\s*(\d+)/);
+          if (playCountMatch && playCountMatch[1]) {
+            views = parseInt(playCountMatch[1], 10);
+            isLive = true;
+          }
+        }
+      } catch (e) {
+        console.warn('TikTok HTML stats scrape failed', e);
+      }
+
+      return res.json({
+        success: true,
+        url: rawUrl,
+        platform,
+        title,
+        author,
+        thumbnail,
+        views,
+        isLiveFetched: isLive,
+        verifiedAt: new Date().toISOString(),
+      });
+    }
+
+    // --- INSTAGRAM REELS HANDLER ---
+    if (platform === 'Instagram Reels') {
+      let title = 'Instagram Reel';
+      let author = 'Instagram Creator';
+      let thumbnail = '';
+      let views = 0;
+      let isLive = false;
+
+      // Extract shortcode
+      const igMatch = rawUrl.match(/(?:reel|p)\/([a-zA-Z0-9_-]+)/);
+      const shortcode = igMatch ? igMatch[1] : null;
+
+      try {
+        const igRes = await fetch(`https://api.instagram.com/oembed/?url=${encodeURIComponent(rawUrl)}`);
+        if (igRes.ok) {
+          const igData = await igRes.json();
+          title = igData.title || title;
+          author = igData.author_name || author;
+          thumbnail = igData.thumbnail_url || thumbnail;
+          isLive = true;
+        }
+      } catch (e) {
+        console.warn('Instagram oEmbed failed', e);
+      }
+
+      return res.json({
+        success: true,
+        url: rawUrl,
+        platform,
+        videoId: shortcode || undefined,
+        title,
+        author,
+        thumbnail,
+        views,
+        isLiveFetched: isLive,
+        verifiedAt: new Date().toISOString(),
+      });
+    }
+
+    // --- FALLBACK GENERIC PLATFORM ---
+    return res.json({
+      success: true,
+      url: rawUrl,
+      platform: 'Other',
+      title: 'Submitted Video Clip',
+      author: 'Clipper',
+      thumbnail: '',
+      views: 0,
+      isLiveFetched: false,
+      verifiedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('Error verifying video URL:', err);
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to inspect video URL: ' + (err.message || 'Internal server error'),
+    });
+  }
+});
+
 // GET waitlist count and stats (safe public endpoint without exposing personal details)
 app.get('/api/waitlist', (req, res) => {
   const entries = readWaitlist();

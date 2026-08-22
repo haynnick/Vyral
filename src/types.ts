@@ -33,6 +33,8 @@ export interface AuthResult {
   error?: string;
 }
 
+export type ClipStatus = 'active_earning' | 'auto_paid' | 'flagged' | 'pending_approval' | 'approved' | 'rejected' | 'paid';
+
 export interface SubmittedClip {
   id: string;
   clipperId: string;
@@ -42,9 +44,17 @@ export interface SubmittedClip {
   campaignTitle: string;
   platform: PlatformType | string;
   clipUrl: string;
+  videoTitle?: string;
+  authorName?: string;
+  thumbnailUrl?: string;
   verifiedViews: number;
+  lastVerifiedAt?: string;
   earnedAmount: number;
-  status: 'pending' | 'verified' | 'paid';
+  status: ClipStatus;
+  rejectionReason?: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  paidAt?: string;
   submittedAt: string;
 }
 
